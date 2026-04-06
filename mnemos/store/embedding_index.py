@@ -140,6 +140,122 @@ class _GeminiEmbedder:
         return all_results
 
 
+# --- Ollama embedding (local-first, no API key needed) ---
+
+class _OllamaEmbedder:
+    """Generates embeddings via a local Ollama instance.
+
+    Ollama exposes /api/embed for embedding generation.
+    No API key required — all data stays on-device.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "nomic-embed-text",
+        base_url: str = "http://localhost:11434",
+    ):
+        self._model_name = model_name
+        self._base_url = base_url.rstrip("/")
+        self._dims: int | None = None
+
+    @property
+    def dims(self) -> int:
+        return self._dims or 768  # nomic-embed-text default
+
+    @property
+    def model_name(self) -> str:
+        return f"ollama/{self._model_name}"
+
+    def embed(self, text: str) -> list[float] | None:
+        payload = json.dumps({
+            "model": self._model_name,
+            "input": text,
+        }).encode()
+        req = urllib.request.Request(
+            f"{self._base_url}/api/embed",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=60)
+            data = json.loads(resp.read())
+            embeddings = data.get("embeddings", [])
+            if embeddings and len(embeddings) > 0:
+                values = embeddings[0]
+                self._dims = len(values)
+                return values
+            return None
+        except Exception:
+            return None
+
+    def batch_embed(self, texts: list[str]) -> list[list[float] | None]:
+        # Ollama /api/embed supports batch input
+        payload = json.dumps({
+            "model": self._model_name,
+            "input": texts,
+        }).encode()
+        req = urllib.request.Request(
+            f"{self._base_url}/api/embed",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=120)
+            data = json.loads(resp.read())
+            embeddings = data.get("embeddings", [])
+            if embeddings:
+                self._dims = len(embeddings[0])
+                return embeddings
+            return [None] * len(texts)
+        except Exception:
+            # Fall back to individual calls
+            return [self.embed(t) for t in texts]
+
+
+def _check_ollama_embedding(base_url: str = "http://localhost:11434") -> bool:
+    """Check if Ollama is running and has an embedding model available."""
+    try:
+        req = urllib.request.Request(f"{base_url}/api/tags")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read())
+            models = [m.get("name", "") for m in data.get("models", [])]
+            # Check for common embedding models
+            embed_models = [
+                m for m in models
+                if any(e in m for e in ["embed", "nomic", "mxbai", "bge"])
+            ]
+            return len(embed_models) > 0
+    except Exception:
+        return False
+
+
+def _get_ollama_embed_model(base_url: str = "http://localhost:11434") -> str | None:
+    """Find the best available embedding model in Ollama."""
+    try:
+        req = urllib.request.Request(f"{base_url}/api/tags")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read())
+            models = [m.get("name", "") for m in data.get("models", [])]
+            # Preference order for embedding models
+            for preferred in [
+                "nomic-embed-text",
+                "mxbai-embed-large",
+                "bge-large",
+                "bge-m3",
+                "all-minilm",
+            ]:
+                for m in models:
+                    if preferred in m:
+                        return m
+            # Any model with "embed" in name
+            for m in models:
+                if "embed" in m:
+                    return m
+            return None
+    except Exception:
+        return None
+
+
 # --- Local sentence-transformers fallback ---
 
 _HAS_LOCAL = False
@@ -159,33 +275,33 @@ def _check_local_deps() -> bool:
 
 class _LocalEmbedder:
     """Generates embeddings via local sentence-transformers."""
-    
+
     def __init__(self, model_name: str = "all-MiniLM-L6-v2"):
         self._model_name = model_name
         self._model: Any = None
         self._dims = 384
-    
+
     @property
     def dims(self) -> int:
         return self._dims
-    
+
     @property
     def model_name(self) -> str:
         return self._model_name
-    
+
     def _get_model(self):
         if self._model is None:
             from sentence_transformers import SentenceTransformer
             self._model = SentenceTransformer(self._model_name)
         return self._model
-    
+
     def embed(self, text: str) -> list[float] | None:
         model = self._get_model()
         if model is None:
             return None
         vec = model.encode(text, normalize_embeddings=True)
         return vec.tolist()
-    
+
     def batch_embed(self, texts: list[str]) -> list[list[float] | None]:
         model = self._get_model()
         if model is None:
@@ -218,23 +334,45 @@ class EmbeddingIndex:
     ) -> None:
         self._db_path = db_path
         self._conn: sqlite3.Connection | None = None
-        self._embedder: _GeminiEmbedder | _LocalEmbedder | None = None
+        self._embedder: (
+            _OllamaEmbedder | _GeminiEmbedder | _LocalEmbedder | None
+        ) = None
         self._available = False
-        
-        # Resolve Gemini API key
-        api_key = gemini_api_key or _load_env_key("GEMINI_API_KEY")
-        
-        if api_key:
-            gemini_model = model_name or os.environ.get(
-                "MNEMOS_EMBEDDING_MODEL", "gemini-embedding-2-preview"
+
+        # Check for forced embedding provider
+        embed_provider = os.environ.get("MNEMOS_EMBEDDING_PROVIDER", "").lower()
+
+        # Priority: forced provider > Ollama local > Gemini API > sentence-transformers
+        ollama_host = os.environ.get(
+            "OLLAMA_HOST", "http://localhost:11434"
+        ).rstrip("/")
+
+        if embed_provider == "ollama" or (
+            not embed_provider and _check_ollama_embedding(ollama_host)
+        ):
+            ollama_model = (
+                model_name
+                or os.environ.get("MNEMOS_EMBEDDING_MODEL")
+                or _get_ollama_embed_model(ollama_host)
+                or "nomic-embed-text"
             )
-            self._embedder = _GeminiEmbedder(api_key, gemini_model)
+            self._embedder = _OllamaEmbedder(ollama_model, ollama_host)
             self._available = True
-        elif _check_local_deps():
-            local_model = model_name or "all-MiniLM-L6-v2"
-            self._embedder = _LocalEmbedder(local_model)
-            self._available = True
-        
+        else:
+            # Resolve Gemini API key
+            api_key = gemini_api_key or _load_env_key("GEMINI_API_KEY")
+
+            if api_key and embed_provider != "local":
+                gemini_model = model_name or os.environ.get(
+                    "MNEMOS_EMBEDDING_MODEL", "gemini-embedding-2-preview"
+                )
+                self._embedder = _GeminiEmbedder(api_key, gemini_model)
+                self._available = True
+            elif _check_local_deps():
+                local_model = model_name or "all-MiniLM-L6-v2"
+                self._embedder = _LocalEmbedder(local_model)
+                self._available = True
+
         if self._available and db_path:
             self._init_table()
 
@@ -276,7 +414,9 @@ class EmbeddingIndex:
     
     @property
     def backend(self) -> str:
-        if isinstance(self._embedder, _GeminiEmbedder):
+        if isinstance(self._embedder, _OllamaEmbedder):
+            return f"ollama ({self._embedder.model_name})"
+        elif isinstance(self._embedder, _GeminiEmbedder):
             return f"gemini ({self._embedder.model_name})"
         elif isinstance(self._embedder, _LocalEmbedder):
             return f"local ({self._embedder.model_name})"

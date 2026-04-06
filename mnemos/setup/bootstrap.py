@@ -52,6 +52,12 @@ MNEMOS_WORKSPACE={workspace}
 # MNEMOS_SHARED_DB=~/.mnemos/shared.db
 
 # ── LLM Provider (pick one) ──
+# Local-first: Ollama (no API key needed, data stays on-device)
+# MNEMOS_LLM_PROVIDER=ollama
+# OLLAMA_HOST=http://localhost:11434
+# OLLAMA_MODEL=gemma4:31b
+
+# Cloud providers:
 # MNEMOS_LLM_PROVIDER=openrouter
 # OPENROUTER_API_KEY=your-key-here
 # MNEMOS_MODEL=anthropic/claude-sonnet-4-5
@@ -63,6 +69,11 @@ MNEMOS_WORKSPACE={workspace}
 # OPENAI_API_KEY=your-key-here
 
 # ── Embedding Support (optional) ──
+# Local-first: Ollama embedding (auto-detected if running)
+# MNEMOS_EMBEDDING_PROVIDER=ollama
+# MNEMOS_EMBEDDING_MODEL=nomic-embed-text
+#
+# Cloud: Gemini API
 # GOOGLE_API_KEY=your-key-here
 
 # ── Substrate Configuration ──

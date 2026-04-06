@@ -275,15 +275,27 @@ def _load_openclaw_openrouter_key() -> str:
     return ""
 
 
+def _check_ollama_available(base_url: str = "http://localhost:11434") -> bool:
+    """Check if Ollama is running and responding."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(f"{base_url}/api/tags")
+        with urllib.request.urlopen(req, timeout=3):
+            return True
+    except Exception:
+        return False
+
+
 def create_client() -> "LLMClient | None":
     """Auto-detect and create the appropriate LLM client.
 
     Checks env vars and .env files in order:
-    1. MNEMOS_LLM_PROVIDER env var (openai|anthropic|openrouter) — forces provider
-    2. ANTHROPIC_API_KEY → AnthropicClient
-    3. OPENROUTER_API_KEY → OpenRouterClient
-    4. OPENAI_API_KEY → OpenAIClient
-    5. Neither → None (system uses rule-based fallbacks)
+    1. MNEMOS_LLM_PROVIDER env var (ollama|openai|anthropic|openrouter) — forces provider
+    2. Ollama running locally → OllamaClient (data sovereignty, no API key needed)
+    3. ANTHROPIC_API_KEY → AnthropicClient
+    4. OPENROUTER_API_KEY → OpenRouterClient
+    5. OPENAI_API_KEY → OpenAIClient
+    6. Neither → None (system uses rule-based fallbacks)
 
     Returns:
         LLMClient instance, or None if no API keys found.
@@ -293,12 +305,22 @@ def create_client() -> "LLMClient | None":
     if not model_override:
         model_override = _load_env_key("MNEMOS_MODEL")
 
-    # Allow forcing a specific provider (e.g., when Anthropic is out of credits)
+    # Allow forcing a specific provider
     forced = os.environ.get("MNEMOS_LLM_PROVIDER", "").lower()
     if not forced:
         forced = _load_env_key("MNEMOS_LLM_PROVIDER").lower()
 
-    if forced == "openai":
+    if forced == "ollama":
+        ollama_host = (
+            os.environ.get("OLLAMA_HOST", "").strip()
+            or _load_env_key("OLLAMA_HOST")
+            or "http://localhost:11434"
+        )
+        return OllamaClient(
+            model=model_override or os.environ.get("OLLAMA_MODEL", "gemma4:31b"),
+            base_url=ollama_host,
+        )
+    elif forced == "openai":
         key = _load_env_key("OPENAI_API_KEY")
         if key:
             return OpenAIClient(api_key=key, model=model_override or "gpt-4o-mini")
@@ -312,6 +334,18 @@ def create_client() -> "LLMClient | None":
                 model=model_override or "anthropic/claude-sonnet-4-5",
             )
     # forced == "anthropic" or empty string → fall through to auto-detect
+
+    # Auto-detect: check Ollama first (local-first, no API key needed)
+    ollama_host = (
+        os.environ.get("OLLAMA_HOST", "").strip()
+        or _load_env_key("OLLAMA_HOST")
+        or "http://localhost:11434"
+    )
+    if _check_ollama_available(ollama_host):
+        return OllamaClient(
+            model=model_override or os.environ.get("OLLAMA_MODEL", "gemma4:31b"),
+            base_url=ollama_host,
+        )
 
     anthropic_key = _load_env_key("ANTHROPIC_API_KEY")
     if anthropic_key:
@@ -330,6 +364,77 @@ def create_client() -> "LLMClient | None":
         return OpenAIClient(api_key=openai_key, model="gpt-4o-mini")
 
     return None
+
+
+class OllamaClient:
+    """LLM client using a local Ollama instance.
+
+    Ollama exposes an OpenAI-compatible API at localhost:11434/v1.
+    No API key required — all data stays on-device.
+
+    Env vars:
+        OLLAMA_HOST: Override base URL (default: http://localhost:11434)
+        OLLAMA_MODEL: Override model (default: gemma4:31b)
+    """
+
+    def __init__(
+        self,
+        model: str = "gemma4:31b",
+        base_url: str | None = None,
+        max_tokens: int = 2000,
+    ) -> None:
+        self._model = model or os.environ.get("OLLAMA_MODEL", "gemma4:31b")
+        self._base_url = (
+            base_url
+            or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        ).rstrip("/")
+        self._max_tokens = max_tokens
+
+    def _call(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float = 0.3,
+        max_tokens: int | None = None,
+    ) -> str:
+        """Make an OpenAI-compatible chat completion call to Ollama."""
+        import json
+        import urllib.request
+
+        body = json.dumps({
+            "model": self._model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens or self._max_tokens,
+            "stream": False,
+        }).encode()
+
+        req = urllib.request.Request(
+            f"{self._base_url}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        # Ollama on local hardware can be slow for large models — generous timeout
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            data = json.loads(resp.read())
+        return data["choices"][0]["message"]["content"]
+
+    def complete(self, prompt: str) -> str:
+        """Send a prompt to Ollama and return the response text."""
+        return self._call([{"role": "user", "content": prompt}])
+
+    def structured_complete(
+        self,
+        system: str,
+        user: str,
+        temperature: float = 0.0,
+        max_tokens: int = 2000,
+    ) -> str:
+        """Send a system+user prompt with temperature control."""
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": user})
+        return self._call(messages, temperature=temperature, max_tokens=max_tokens)
 
 
 class OpenAIClient:

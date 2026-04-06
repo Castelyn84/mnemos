@@ -48,6 +48,9 @@ class SubstrateConfig:
     verbose: bool = True
 
     # ── LLM ──
+    # Model aliases: when using Ollama, these are ignored and the single
+    # OLLAMA_MODEL is used for all tasks. For OpenRouter, these map to
+    # MODEL_MAP entries in substrate/llm.py.
     llm_models: dict = field(default_factory=lambda: {
         "extraction": "flash",
         "softening": "flash",
@@ -56,6 +59,11 @@ class SubstrateConfig:
         "creative_association": "flash",
         "wandering": "flash",
     })
+
+    # ── Ollama (local-first) ──
+    ollama_host: str = "http://localhost:11434"
+    ollama_model: str = "gemma4:31b"
+    ollama_embedding_model: str = "nomic-embed-text"
 
     @classmethod
     def from_env(cls) -> "SubstrateConfig":
@@ -76,4 +84,10 @@ class SubstrateConfig:
             kwargs["db_path"] = v
         if v := os.environ.get("MNEMOS_LOG_DIR"):
             kwargs["log_dir"] = v
+        if v := os.environ.get("OLLAMA_HOST"):
+            kwargs["ollama_host"] = v
+        if v := os.environ.get("OLLAMA_MODEL"):
+            kwargs["ollama_model"] = v
+        if v := os.environ.get("MNEMOS_EMBEDDING_MODEL"):
+            kwargs["ollama_embedding_model"] = v
         return cls(**kwargs)
